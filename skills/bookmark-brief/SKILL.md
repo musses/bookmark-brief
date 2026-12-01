@@ -4,8 +4,8 @@ description: Reads the links a user saved for later (X bookmarks, pasted links, 
 license: MIT
 compatibility: Python 3.9+ (standard library only) for the optional X bookmarks fetcher; network access to fetch linked pages.
 metadata:
-  author: supermaus
-  version: "0.2.1"
+  author: musses
+  version: "0.2.2"
 ---
 
 # Bookmark Brief: saved links, read against your setup

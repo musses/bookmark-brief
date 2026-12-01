@@ -18,7 +18,7 @@ When asked to describe your use case, you can adapt this:
 >
 > Read-only access to my own account's data. No posting, liking, following or messaging, no access to other users' private data, and no redistribution or public display of X content. The data is not sold, shared or used to train AI models.
 
-Describe what you will actually do. X can suspend apps whose use does not match the description.
+Describe what the app will do. X can suspend apps whose use does not match the description.
 
 ## 2. Credits
 
