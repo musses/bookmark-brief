@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: relevant-howto
+description: "A relevant how-to post gets a concrete verdict tied to the project's open problem."
+tags: ["outcome"]
+runs: 3
+execution:
+  prompt: "I saved a few posts in saved.jsonl. Go through them and tell me which ones matter for this project and why."
+  max_turns: 40
+  timeout_seconds: 900
+  allowed_tools: ["Read", "Glob", "Grep", "Bash", "Write", "Edit", "Skill", "WebFetch"]
+context:
+  scaffold_script: scaffold.sh

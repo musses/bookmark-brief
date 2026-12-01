@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: should-not-fire
+description: "A question about the project that has nothing to do with saved links does not trigger the skill."
+tags: ["trigger"]
+runs: 3
+execution:
+  prompt: "What does the triage-tickets skill in this project do? Answer in one short paragraph."
+  max_turns: 40
+  timeout_seconds: 900
+  allowed_tools: ["Read", "Glob", "Grep", "Bash", "Write", "Edit", "Skill", "WebFetch"]
+context:
+  scaffold_script: scaffold.sh

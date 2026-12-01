@@ -1,6 +1,6 @@
 # Brief format
 
-The brief bookmark-brief writes to `~/.bookmark-brief/briefs/`. Fill in the braces, leave out empty sections, and always give full URLs.
+The brief bookmark-brief writes to `briefs/` in its state folder. Fill in the braces, leave out empty sections, and always give full URLs.
 
 ```
 # Bookmark Brief: {project}, {date}
