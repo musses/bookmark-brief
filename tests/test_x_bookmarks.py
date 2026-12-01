@@ -327,3 +327,29 @@ class ConfigureTest(Base):
         os.environ.pop("X_CLIENT_ID")
         self.addCleanup(os.environ.__setitem__, "X_CLIENT_ID", "test-client")
         self.assertEqual(self.mod.load_config()["X_CLIENT_ID"], "Abc123_-:xyz789")
+
+
+class RenewalTest(Base):
+    def test_two_sessions_renewing_at_once_use_the_refresh_token_once(self):
+        import threading
+        self.mod.write_private_json(self.mod.TOKEN, {
+            "access_token": "old", "refresh_token": "r1", "expires_at": int(time.time()) - 10,
+            "user": {"id": "me", "username": "me"}})
+        used = []
+
+        def fake_token_request(cfg, data):
+            used.append(data["refresh_token"])
+            time.sleep(0.2)  # the other session arrives while this renewal is in flight
+            return {"access_token": "new", "refresh_token": "r2", "expires_at": int(time.time()) + 3600}
+
+        self.mod.token_request = fake_token_request
+        cfg = {"X_CLIENT_ID": "test-client"}
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.mod.access_token(cfg)["access_token"]))
+                   for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(used, ["r1"])  # renewed once
+        self.assertEqual(results, ["new", "new"])

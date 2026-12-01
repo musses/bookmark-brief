@@ -18,6 +18,7 @@ Config (environment, or KEY=VALUE lines in ~/.bookmark-brief/x.env):
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import http.server
 import json
@@ -159,15 +160,23 @@ def access_token(cfg):
     tok = read_json(TOKEN, None)
     if not tok:
         raise SetupError("no token yet. Run: x_bookmarks.py setup")
-    if time.time() >= tok.get("expires_at", 0):
+    if time.time() < tok.get("expires_at", 0):
+        return tok
+    # X rotates refresh tokens: each one works once. Several sessions can share this state, so
+    # renewal is serialised with a lock, and whoever waited re-reads the token the first one wrote.
+    ensure_home()
+    with open(HOME / "x-token.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tok = read_json(TOKEN, None) or tok
+        if time.time() < tok.get("expires_at", 0):
+            return tok
         if not tok.get("refresh_token"):
             raise SetupError("token expired and no refresh token. Run: x_bookmarks.py setup")
         new = token_request(cfg, {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"]})
         new.setdefault("refresh_token", tok["refresh_token"])
         new["user"] = tok.get("user")
         write_private_json(TOKEN, new)
-        tok = new
-    return tok
+        return new
 
 
 def api_get(tok, path, params):

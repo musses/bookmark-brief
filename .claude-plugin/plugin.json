@@ -1,6 +1,6 @@
 {
   "name": "bookmark-brief",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Read the links you saved for later (X bookmarks, pasted links) against your project's actual setup: what's new versus how you work today, and whether to ignore, read, try or build.",
   "license": "MIT"
 }

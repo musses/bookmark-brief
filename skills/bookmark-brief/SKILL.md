@@ -5,7 +5,7 @@ license: MIT
 compatibility: Python 3.9+ (standard library only) for the optional X bookmarks fetcher; network access to fetch linked pages.
 metadata:
   author: supermaus
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # Bookmark Brief: saved links, read against your setup
