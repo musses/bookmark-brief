@@ -1,0 +1,13 @@
+{
+  "name": "bookmark-brief",
+  "owner": {
+    "name": "Supermaus"
+  },
+  "plugins": [
+    {
+      "name": "bookmark-brief",
+      "source": "./",
+      "description": "Read the links you saved for later (X bookmarks, pasted links) against your project's actual setup: what each one would change, and whether to ignore, read, try or build."
+    }
+  ]
+}
