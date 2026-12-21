@@ -123,6 +123,7 @@ class ListTest(Base):
         super().setUp()
         self.bookmarks = []  # list of (id, created_at), index 0 = most recently bookmarked
         self.requests = []
+        self.x_cap_silent = False  # real X: the list just ends at 800, with no next_token
 
         def fake_api_get(tok, path, params):
             if path == "/tweets":
@@ -132,7 +133,11 @@ class ListTest(Base):
             end = start + params["max_results"]
             resp = {"data": [tweet(i, f"post {i}", created_at=c) for i, c in self.bookmarks[start:end]],
                     "includes": {"users": [{"id": "u1", "username": "alice"}]}, "meta": {}}
-            if end < len(self.bookmarks):
+            if self.x_cap_silent:
+                resp["data"] = resp["data"][:max(0, 800 - start)]
+                if end < min(800, len(self.bookmarks)):
+                    resp["meta"]["next_token"] = str(end)
+            elif end < len(self.bookmarks):
                 resp["meta"]["next_token"] = str(end)
             return resp
 
@@ -148,6 +153,12 @@ class ListTest(Base):
     def keys(self):
         return [i["key"][2:] for i in self.inbox()]
 
+    def rebookmark(self, index):
+        """Remove a bookmark and add it again: it jumps to the top of the list."""
+        entry = self.bookmarks.pop(index)
+        self.bookmarks.insert(0, entry)
+        return entry[0]
+
     def fetch(self, **kw):
         self.requests.clear()
         return self.run_cmd(**kw)
@@ -160,9 +171,9 @@ class ListTest(Base):
             self.mod.cmd_fetch(args())
 
     def test_first_import_all(self):
-        self.save(268)
+        self.save(250)
         state = self.fetch(all=True)
-        self.assertEqual(len(self.keys()), 268)
+        self.assertEqual(len(self.keys()), 250)
         self.assertEqual(state["last_stop"], "end_of_list")
 
     def test_first_import_since_skips_old_posts_and_remembers_them(self):
@@ -173,7 +184,7 @@ class ListTest(Base):
         self.assertEqual(len(state["skipped"]), 40)
 
     def test_first_import_max_posts(self):
-        self.save(268)
+        self.save(250)
         self.fetch(max_posts=30)
         self.assertEqual(len(self.keys()), 30)
         self.assertEqual(self.keys()[-1], self.bookmarks[0][0])  # newest saved is last in the inbox
@@ -181,7 +192,7 @@ class ListTest(Base):
     # refresh: starts where the last run left off
 
     def test_refresh_after_capped_import_does_not_go_back(self):
-        self.save(268)
+        self.save(250)
         self.fetch(max_posts=30)
         new = self.save(5)
         self.fetch()
@@ -228,6 +239,53 @@ class ListTest(Base):
         self.assertIn("may be missing", self.stderr)
         self.assertEqual(len(self.keys()), 20 + 800)
 
+    def test_rebookmarked_old_post_does_not_end_the_refresh(self):
+        self.save(30)
+        self.fetch(all=True)
+        new = self.save(15)
+        self.rebookmark(40)  # an old one, now on top of the 15 new
+        state = self.fetch()
+        self.assertEqual(self.keys()[-15:], new)
+        self.assertEqual(len(set(self.keys())), 45)
+        self.assertEqual(state["last_stop"], "caught_up")
+
+    def test_silent_cap_at_800_still_warns(self):
+        self.x_cap_silent = True
+        self.save(20)
+        self.fetch(all=True)
+        self.save(900)
+        state = self.fetch()
+        self.assertEqual(state["last_stop"], "cap")
+        self.assertIn("may be missing", self.stderr)
+
+    def test_short_list_end_is_not_a_cap(self):
+        self.save(3)
+        self.fetch(all=True)
+        self.save(2)
+        state = self.fetch()
+        self.assertEqual(state["last_stop"], "caught_up")
+        self.assertNotIn("may be missing", self.stderr)
+
+    def test_interrupted_run_does_not_duplicate_inbox_lines(self):
+        self.save(10)
+        self.fetch(all=True)
+        self.save(3)
+        self.mod.write_private_json(self.mod.STATE, {**self.mod.read_json(self.mod.STATE, {}),
+                                                     "seen": sorted(self.keys())[:10]})
+        with self.mod.INBOX.open("a") as f:  # inbox written, state not: as if the run stopped there
+            f.write(json.dumps({"key": f"x:{self.bookmarks[0][0]}", "url": "u"}) + "\n")
+        self.fetch()
+        self.assertEqual(len(self.keys()), len(set(self.keys())))
+
+    def test_other_account_is_refused(self):
+        self.save(5)
+        self.fetch(all=True)
+        tok = self.mod.read_json(self.mod.TOKEN, None)
+        tok["user"] = {"id": "someone-else", "username": "other"}
+        self.mod.write_private_json(self.mod.TOKEN, tok)
+        with self.assertRaises(self.mod.SetupError):
+            self.mod.cmd_fetch(args())
+
     # backfill
 
     def test_backfill_adds_older_posts_before_the_rest(self):
@@ -256,12 +314,14 @@ class ListTest(Base):
         p = self.mod.parse_since
         self.assertEqual(p("2025-01-01").year, 2025)
         self.assertLess(p("12m"), p("1m"))
-        with self.assertRaises(self.mod.SetupError):
-            p("last year")
+        for bad in ("last year", "", "  "):
+            with self.assertRaises(self.mod.SetupError):
+                p(bad)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_post_without_date_is_kept(self):
+        self.bookmarks = [("1", "not a date"), ("2", days_ago(900))]
+        self.fetch(since="12m")
+        self.assertEqual(self.keys(), ["1"])
 
 
 class SetupTest(Base):
@@ -353,3 +413,35 @@ class RenewalTest(Base):
             t.join()
         self.assertEqual(used, ["r1"])  # renewed once
         self.assertEqual(results, ["new", "new"])
+
+
+class HttpTest(Base):
+    def test_redirect_is_refused_so_the_token_never_follows_it(self):
+        import http.server
+        import threading
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=srv.handle_request, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        with self.assertRaises(RuntimeError) as cm:
+            self.mod.request_json("GET", f"http://127.0.0.1:{srv.server_port}/x",
+                                  headers={"Authorization": "Bearer secret"})
+        self.assertIn("redirect", str(cm.exception))
+        self.assertNotIn("secret", str(cm.exception))
+
+    def test_network_error_is_a_clean_error(self):
+        with self.assertRaises(RuntimeError):
+            self.mod.request_json("GET", "http://127.0.0.1:1/nothing-listens-here")
+
+
+if __name__ == "__main__":
+    unittest.main()
