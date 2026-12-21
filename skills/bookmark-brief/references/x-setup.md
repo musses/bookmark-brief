@@ -54,7 +54,7 @@ X_CLIENT_ID=your-client-id
 
 ```bash
 chmod 600 ~/.bookmark-brief/x.env
-python3 <path-to-skill>/scripts/x_bookmarks.py setup
+python3 -I <path-to-skill>/scripts/x_bookmarks.py setup
 ```
 
 Your browser opens on X. Approve, and the terminal prints `Logged in as @you`. The login renews itself from then on.

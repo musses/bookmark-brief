@@ -18,7 +18,9 @@ Config (environment, or KEY=VALUE lines in ~/.bookmark-brief/x.env):
 
 import argparse
 import base64
+import contextlib
 import fcntl
+import getpass
 import hashlib
 import http.server
 import json
@@ -51,15 +53,18 @@ EXPANSIONS = "author_id,attachments.media_keys,referenced_tweets.id,referenced_t
 USER_FIELDS = "username,name"
 MEDIA_FIELDS = "type,url,preview_image_url"
 
-USER_AGENT = "bookmark-brief/0.1"
+USER_AGENT = "bookmark-brief/0.3"
 
-# Observed 2026-12-01: with max_results=100 the bookmarks endpoint returned 99 posts and no
-# next_token although the account had 268 bookmarks. Pages of 50 paginate correctly.
+# Observed 2026-12: with max_results=100 the bookmarks endpoint returned 99 posts and no
+# next_token although the account had more bookmarks. Pages of 50 paginate correctly.
 PAGE_SIZE = 50
 # A routine refresh usually finds a handful of new bookmarks, so the first request is small
 # and only an all-new first page leads on to full pages. Owned reads are billed per post.
 FIRST_PAGE_SIZE = 10
 MAX_POSTS = 800  # X returns at most your 800 most recent bookmarks
+# A refresh stops after this many bookmarks in a row that were fetched before. One known post
+# among new ones is a re-bookmark (it jumps to the top of the list), not the end of what is new.
+KNOWN_RUN_TO_STOP = 5
 
 REQUEST_TIMEOUT = 30  # seconds per API call; X answers in well under a second when healthy
 LOGIN_WAIT = 300  # seconds setup waits for the browser approval before giving up
@@ -107,16 +112,28 @@ def ensure_home():
     os.chmod(HOME, 0o700)
 
 
-def write_private_json(path, data):
+def write_private(path, text):
+    """Atomic write, created 0600 from the start so a token is never readable by others, even
+    briefly. The temp name carries the process id, so two writers never touch each other's file."""
     ensure_home()
-    tmp = path.with_suffix(".tmp")
-    if tmp.exists():
-        tmp.unlink()
-    # Created 0600 from the start: the token must never be readable by others, even briefly.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(data, indent=2))
+        f.write(text)
     tmp.replace(path)
+
+
+def write_private_json(path, data):
+    write_private(path, json.dumps(data, indent=2))
+
+
+@contextlib.contextmanager
+def locked(name):
+    """An exclusive lock shared by every session using this state folder."""
+    ensure_home()
+    with open(HOME / name, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def now_iso():
@@ -124,6 +141,17 @@ def now_iso():
 
 
 # ---------- HTTP ----------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib copies the Authorization header into a redirected request, so a redirect to
+    another host would carry the token with it. X's API does not redirect; refuse if it ever does."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"refused redirect to {newurl.split('?')[0]}", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
 
 def request_json(method, url, *, data=None, headers=None):
     headers = {"User-Agent": USER_AGENT, **(headers or {})}
@@ -133,15 +161,21 @@ def request_json(method, url, *, data=None, headers=None):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        with OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:500]
+        if 300 <= e.code < 400:
+            raise RuntimeError(f"refused a redirect (HTTP {e.code}) from {url.split('?')[0]}")
+        detail = (e.read() or b"").decode(errors="replace")[:500] if e.fp else str(e.msg)
         if e.code == 429:
             reset = e.headers.get("x-rate-limit-reset")
             when = datetime.fromtimestamp(int(reset), timezone.utc).isoformat() if reset else "unknown"
             raise RuntimeError(f"rate limited by X (resets {when}): {detail}")
         raise RuntimeError(f"HTTP {e.code} from {url.split('?')[0]}: {detail}")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise RuntimeError(f"network error reaching {url.split('?')[0]}: {getattr(e, 'reason', e)}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError(f"unexpected non-JSON reply from {url.split('?')[0]}")
 
 
 def token_request(cfg, data):
@@ -164,9 +198,7 @@ def access_token(cfg):
         return tok
     # X rotates refresh tokens: each one works once. Several sessions can share this state, so
     # renewal is serialised with a lock, and whoever waited re-reads the token the first one wrote.
-    ensure_home()
-    with open(HOME / "x-token.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked("x-token.lock"):
         tok = read_json(TOKEN, None) or tok
         if time.time() < tok.get("expires_at", 0):
             return tok
@@ -195,18 +227,12 @@ def cmd_configure(args):
         raise SetupError("that does not look like an OAuth 2.0 Client ID (letters, digits, '-', '_', ':' only)")
     lines = [f"X_CLIENT_ID={args.client_id}"]
     if args.secret_from_stdin:
-        secret = sys.stdin.readline().strip()
+        # Typed into a terminal, the secret is not echoed; piped in, it is read as one line.
+        secret = (getpass.getpass("X client secret: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
         if not CLIENT_ID_PATTERN.fullmatch(secret):
             raise SetupError("the client secret contains unexpected characters")
         lines.append(f"X_CLIENT_SECRET={secret}")
-    ensure_home()
-    tmp = ENV_FILE.with_suffix(".tmp")
-    if tmp.exists():
-        tmp.unlink()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(lines) + "\n")
-    tmp.replace(ENV_FILE)
+    write_private(ENV_FILE, "\n".join(lines) + "\n")
     print(f"Wrote {ENV_FILE}. Next: x_bookmarks.py setup (opens the X login in your browser).")
 
 
@@ -268,14 +294,19 @@ def cmd_setup(args):
         def log_message(self, *a):
             pass
 
-    # Bound to the loopback address only, so nothing outside this machine can reach it.
-    server = http.server.HTTPServer((parsed.hostname, parsed.port or 80), Handler)
+    # Bound to the loopback address only, so nothing outside this machine can reach it. Each
+    # connection gets its own thread, so a local process that connects and stalls cannot hold
+    # up the real callback.
+    server = http.server.ThreadingHTTPServer((parsed.hostname, parsed.port or 80), Handler)
+    server.daemon_threads = True
     print("Opening X login in your browser. If it does not open, visit:\n" + url, file=sys.stderr)
     webbrowser.open(url)
     # Serve until the callback arrives: a stray request (a favicon, a prefetch) must not end the wait.
     deadline = time.time() + LOGIN_WAIT
     while "code" not in result and "error" not in result and time.time() < deadline:
-        server.timeout = max(1, deadline - time.time())
+        # Short waits: with a thread per connection, the callback's result lands just after
+        # handle_request returns, so the loop has to look again soon.
+        server.timeout = 0.5
         server.handle_request()
     server.server_close()
 
@@ -377,6 +408,8 @@ def parse_since(value):
     if value is None:
         return None
     v = value.strip().lower()
+    if not v:
+        raise SetupError("--since needs a value: 12m, 2y, 30d or YYYY-MM-DD")
     now = datetime.now(timezone.utc)
     try:
         if v[-1] in "dmy" and v[:-1].isdigit():
@@ -389,19 +422,26 @@ def parse_since(value):
 
 
 def posted_at(tweet):
-    return datetime.strptime(tweet["created_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    """None when X gives no usable date; such a post is kept, not filtered out."""
+    try:
+        return datetime.strptime(tweet["created_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def read_bookmarks(tok, user_id, *, known, stop_at_known, max_posts, first_size):
     """Walk the bookmark list, most recently bookmarked first. Yields (tweet, lookups) and
-    returns why reading ended: 'caught_up', 'end_of_list' or 'cap'."""
+    returns why reading ended: 'caught_up', 'end_of_list' or 'cap', and how many were read.
+
+    With stop_at_known, reading ends after KNOWN_RUN_TO_STOP known bookmarks in a row (or fewer
+    if the list ends), so a re-bookmarked old post among new ones does not end the refresh."""
     params = {
         "tweet.fields": TWEET_FIELDS,
         "expansions": EXPANSIONS,
         "user.fields": USER_FIELDS,
         "media.fields": MEDIA_FIELDS,
     }
-    size, total = first_size, 0
+    size, total, run, met_known = first_size, 0, 0, False
     while True:
         remaining = max_posts - total
         if remaining <= 0:
@@ -417,17 +457,22 @@ def read_bookmarks(tok, user_id, *, known, stop_at_known, max_posts, first_size)
         )
         data = resp.get("data", [])[:remaining]
         total += len(data)
-        hit_known = False
         for tweet in data:
             if tweet["id"] in known:
-                hit_known = True
+                run += 1
+                met_known = True
                 continue
+            run = 0
             yield tweet, lookups
-        if hit_known and stop_at_known:
+        if stop_at_known and run >= KNOWN_RUN_TO_STOP:
             return "caught_up", total
         token = resp.get("meta", {}).get("next_token")
         if not token:
-            return "end_of_list", total
+            if stop_at_known and met_known:
+                return "caught_up", total
+            # X can end the list at its 800 cap without a next_token, and pages can come back a
+            # post short. A list that ends near 800 without meeting a known bookmark is a cap.
+            return ("cap" if total >= MAX_POSTS - PAGE_SIZE and not met_known else "end_of_list"), total
         params["pagination_token"] = token
 
 
@@ -443,6 +488,12 @@ def collect(gen):
 
 
 def cmd_fetch(args):
+    """Serialised across sessions: two fetches at once would duplicate inbox lines."""
+    with locked("x-fetch.lock"):
+        fetch(args)
+
+
+def fetch(args):
     """Default: everything bookmarked since the last run, whatever the post's age.
     First run: needs a window (--since, --max-posts or --all) so a decade of bookmarks does
     not land in the inbox unasked. backfill: read the whole list again and add older
@@ -454,6 +505,10 @@ def cmd_fetch(args):
         raise SetupError("token has no user. Run: x_bookmarks.py setup")
 
     state = read_json(STATE, {"seen": [], "skipped": [], "last_fetch": None})
+    if state.get("user_id") and state["user_id"] != user_id:
+        raise SetupError(f"this state folder holds another X account's bookmarks (user id {state['user_id']}). "
+                         f"Use a separate folder (BOOKMARK_BRIEF_HOME) for this account, or move "
+                         f"x-state.json and inbox.jsonl aside to start fresh")
     seen, skipped = set(state.get("seen", [])), set(state.get("skipped", []))
     known = seen | skipped
     first = not known
@@ -482,13 +537,14 @@ def cmd_fetch(args):
     saved_at = now_iso()
     new_items, outside = [], []
     for tweet, (users, media, tweets_by_id) in read:
-        if since and posted_at(tweet) < since:
+        when = posted_at(tweet)
+        if since and when and when < since:
             outside.append(tweet["id"])
         else:
             new_items.append(normalise(tweet, users, media, tweets_by_id, saved_at))
 
     if stop == "cap" and not (first or backfill):
-        print(f"warning: read {total} bookmarks without reaching one fetched before; bookmarks saved "
+        print(f"warning: read {total} bookmarks without reaching the ones fetched before; bookmarks saved "
               f"before these may be missing. X only returns the 800 most recent.", file=sys.stderr)
 
     fetch_articles(tok, new_items)
@@ -502,14 +558,20 @@ def cmd_fetch(args):
         return
 
     ensure_home()
-    lines = [json.dumps(i, ensure_ascii=False) + "\n" for i in reversed(new_items)]  # oldest first
-    if backfill and INBOX.exists():
+    existing = INBOX.read_text().splitlines(keepends=True) if INBOX.exists() else []
+    # An interrupted earlier run can have written the inbox but not the state; never add twice.
+    present = set()
+    for line in existing:
+        try:
+            present.add(json.loads(line).get("key"))
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    lines = [json.dumps(i, ensure_ascii=False) + "\n" for i in reversed(new_items)  # oldest first
+             if i["key"] not in present]
+    if backfill:
         # Backfilled bookmarks are backlog: put them before everything already in the inbox, so
         # "most recently saved" stays at the end of the file.
-        lines += INBOX.read_text().splitlines(keepends=True)
-        tmp = INBOX.with_suffix(".tmp")
-        tmp.write_text("".join(lines))
-        tmp.replace(INBOX)
+        write_private(INBOX, "".join(lines + existing))
     else:
         with INBOX.open("a") as f:
             f.writelines(lines)
@@ -519,6 +581,7 @@ def cmd_fetch(args):
     state["skipped"] = sorted((skipped | set(outside)) - added)
     state["last_fetch"] = saved_at
     state["last_stop"] = stop
+    state["user_id"] = user_id
     write_private_json(STATE, state)
     print(f"{summary['mode']}: {len(new_items)} added to {INBOX}, {len(outside)} outside the window, "
           f"{total} read (stop: {stop}).")
@@ -569,7 +632,7 @@ def main():
     except SetupError as e:
         print(f"x_bookmarks: {e}", file=sys.stderr)
         sys.exit(2)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         print(f"x_bookmarks: {e}", file=sys.stderr)
         sys.exit(1)
 
